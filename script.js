@@ -796,6 +796,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (htmlText && htmlText.trim() !== '') {
       const contentDiv = document.createElement('div');
       contentDiv.className = 'msg-content';
+      contentDiv.style.position = 'relative';
+      if (sender.toLowerCase() === 'user') {
+        contentDiv.style.paddingRight = '38px';
+      }
       contentDiv.innerHTML = htmlText;
       if (workedFor && sender.toLowerCase() === 'ai') {
         const workedDiv = document.createElement('div');
@@ -803,7 +807,56 @@ document.addEventListener('DOMContentLoaded', () => {
         workedDiv.innerHTML = `<span class="worked-for-badge"><i class="fa-solid fa-clock"></i> Worked for ${workedFor}</span>`;
         contentDiv.appendChild(workedDiv);
       }
+      
+      if (sender.toLowerCase() === 'user') {
+        msgDiv.dataset.rawPrompt = htmlText;
+        const editBtn = document.createElement('button');
+        editBtn.className = 'msg-edit-btn-icon';
+        editBtn.title = 'Edit prompt';
+        editBtn.innerHTML = '<i class="fa-solid fa-pen"></i>';
+        editBtn.onclick = (e) => {
+          e.stopPropagation();
+          openPromptEditor(msgDiv);
+        };
+        contentDiv.appendChild(editBtn);
+      }
+
       msgDiv.appendChild(contentDiv);
+
+      if (sender.toLowerCase() === 'user') {
+        const editBox = document.createElement('div');
+        editBox.className = 'msg-edit-box';
+        editBox.style.display = 'none';
+        editBox.innerHTML = `
+          <textarea class="msg-edit-textarea" rows="2"></textarea>
+          <div class="msg-edit-actions">
+            <button class="msg-edit-btn cancel">Cancel</button>
+            <button class="msg-edit-btn submit">Update</button>
+          </div>
+        `;
+
+        const textarea = editBox.querySelector('.msg-edit-textarea');
+        const cancelBtn = editBox.querySelector('.msg-edit-btn.cancel');
+        const submitBtn = editBox.querySelector('.msg-edit-btn.submit');
+
+        cancelBtn.onclick = () => {
+          editBox.style.display = 'none';
+          contentDiv.style.display = '';
+        };
+
+        textarea.addEventListener('input', () => {
+          textarea.style.height = 'auto';
+          textarea.style.height = Math.min(textarea.scrollHeight, 180) + 'px';
+        });
+
+        submitBtn.onclick = () => {
+          const newPrompt = textarea.value.trim();
+          if (!newPrompt) return;
+          triggerPromptEdit(msgDiv, newPrompt);
+        };
+
+        msgDiv.appendChild(editBox);
+      }
     }
 
     chatHistory.appendChild(msgDiv);
@@ -814,6 +867,43 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     saveChatState();
+  }
+
+  function openPromptEditor(msgDiv) {
+    const contentDiv = msgDiv.querySelector('.msg-content');
+    const editBox = msgDiv.querySelector('.msg-edit-box');
+    if (!contentDiv || !editBox) return;
+    const textarea = editBox.querySelector('.msg-edit-textarea');
+
+    document.querySelectorAll('.msg-edit-box').forEach(box => {
+      if (box !== editBox && box.style.display !== 'none') {
+        box.style.display = 'none';
+        const parentContent = box.parentElement.querySelector('.msg-content');
+        if (parentContent) parentContent.style.display = '';
+      }
+    });
+
+    textarea.value = msgDiv.dataset.rawPrompt || '';
+    contentDiv.style.display = 'none';
+    editBox.style.display = 'flex';
+    textarea.style.height = 'auto';
+    textarea.style.height = Math.min(textarea.scrollHeight + 5, 180) + 'px';
+    textarea.focus();
+  }
+
+  async function triggerPromptEdit(msgDiv, newPrompt) {
+    const allMsgs = Array.from(chatHistory.querySelectorAll('.message'));
+    const editIndex = allMsgs.indexOf(msgDiv);
+    if (editIndex === -1) return;
+
+    let current = msgDiv;
+    while (current) {
+      const next = current.nextElementSibling;
+      current.remove();
+      current = next;
+    }
+
+    await sendPrompt(newPrompt, editIndex);
   }
 
   window.scrollToBottom = function(e) {
@@ -1283,9 +1373,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
-  async function sendPrompt() {
+  async function sendPrompt(overrideText = null, editIndex = null) {
     unlockIosSpeech();
-    const text = inputField.value.trim();
+    const text = overrideText !== null ? overrideText.trim() : inputField.value.trim();
     if (!text && selectedFiles.length === 0) return;
     if (!socket) return;
 
@@ -1311,8 +1401,10 @@ document.addEventListener('DOMContentLoaded', () => {
     transitionToChat();
     addMessage('User', text || '', attHtmlFinal);
 
-    inputField.value = '';
-    inputField.style.height = 'auto';
+    if (overrideText === null) {
+      inputField.value = '';
+      inputField.style.height = 'auto';
+    }
     selectedFiles = [];
     if (previewContainer) previewContainer.innerHTML = '';
 
@@ -1326,13 +1418,18 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    socket.emit('send_prompt', {
+    const promptPayload = {
       text: text,
       attachments: rawAttachments,
       token: currentToken,
       loadingId: loadingId,
       session_id: currentSessionId
-    });
+    };
+    if (editIndex !== null && editIndex !== undefined) {
+      promptPayload.edit_index = editIndex;
+    }
+
+    socket.emit('send_prompt', promptPayload);
   }
 
 
