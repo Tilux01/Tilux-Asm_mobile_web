@@ -40,11 +40,89 @@ document.addEventListener('DOMContentLoaded', () => {
   let firebaseEventSource = null;
   let lastWakeToken = null;
   let currentEventSourceHostId = null;
+  const _mobilePreviewBlobs = [];
+  const _mobileChatBlobs = [];
+  let isRestoringChatState = false;
 
-  // Restore Saved Credentials & Active Chat State
+  function revokeMobileBlobs(list) {
+    while (list.length > 0) {
+      const url = list.pop();
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }
+  }
+
+  function showMobileConfirm(message, title = 'Confirm Action') {
+    return new Promise((resolve) => {
+      const existing = document.getElementById('mobileConfirmModal');
+      if (existing) existing.remove();
+      const overlay = document.createElement('div');
+      overlay.id = 'mobileConfirmModal';
+      overlay.style.cssText = 'position:fixed;inset:0;background:rgba(5,4,10,0.8);backdrop-filter:blur(10px);z-index:10050;display:flex;align-items:center;justify-content:center;padding:20px;';
+      overlay.innerHTML = `<div style="width:100%;max-width:340px;background:#141418;border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:20px;box-shadow:0 20px 45px rgba(0,0,0,0.6);">
+        <h4 style="font-size:15px;font-weight:600;color:#f4f4f5;margin:0 0 8px 0;">${escapeHtml(title)}</h4>
+        <p style="font-size:13px;line-height:1.45;color:#a1a1aa;margin:0 0 16px 0;">${escapeHtml(message)}</p>
+        <div style="display:flex;justify-content:flex-end;gap:10px;">
+          <button type="button" data-act="cancel" style="padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.06);color:#d4d4d8;font-size:13px;font-weight:600;">Cancel</button>
+          <button type="button" data-act="ok" style="padding:8px 14px;border-radius:10px;border:none;background:linear-gradient(135deg,#a855f7,#7c3aed);color:#fff;font-size:13px;font-weight:600;">Confirm</button>
+        </div>
+      </div>`;
+      document.body.appendChild(overlay);
+      const finish = (ok) => {
+        overlay.remove();
+        resolve(ok);
+      };
+      overlay.querySelector('[data-act="cancel"]').onclick = () => finish(false);
+      overlay.querySelector('[data-act="ok"]').onclick = () => finish(true);
+      overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(false); });
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[ch]));
+  }
+
+  function sanitizeRenderedHtml(htmlStr) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(htmlStr || '');
+    const blockedTags = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'STYLE', 'LINK', 'META', 'BASE', 'FORM']);
+    tpl.content.querySelectorAll('*').forEach((el) => {
+      if (blockedTags.has(el.tagName)) {
+        el.remove();
+        return;
+      }
+      Array.from(el.attributes).forEach((attr) => {
+        const name = attr.name.toLowerCase();
+        const val = (attr.value || '').trim();
+        if (name.startsWith('on') || name === 'srcdoc') {
+          el.removeAttribute(attr.name);
+        } else if ((name === 'href' || name === 'src' || name === 'action') && /^(?:javascript|vbscript|data\s*:\s*text\/html)/i.test(val)) {
+          el.removeAttribute(attr.name);
+        }
+      });
+    });
+    return tpl.innerHTML;
+  }
+
+  function getAuthHeaders(extra = {}) {
+    const tok = currentToken || localStorage.getItem('tilux_token') || '';
+    return {
+      'bypass-tunnel-reminder': 'true',
+      ...(tok ? { 'X-Pair-Token': tok } : {}),
+      ...extra
+    };
+  }
+
+  // Restore Saved Credentials & Compact Chat State
   let savedUrl = localStorage.getItem('tilux_url');
   let savedToken = localStorage.getItem('tilux_token');
-  const savedChatHtml = sessionStorage.getItem('tilux_chat_html');
+  const savedChatJson = sessionStorage.getItem('tilux_chat_messages');
+  sessionStorage.removeItem('tilux_chat_html');
 
   // Purge legacy localtunnel URLs from localStorage
   if (savedUrl && savedUrl.includes('loca.lt')) {
@@ -56,21 +134,70 @@ document.addEventListener('DOMContentLoaded', () => {
   if (savedUrl) serverUrlInput.value = savedUrl;
   if (savedToken) tokenInput.value = savedToken;
 
-  if (savedChatHtml && savedChatHtml.trim().length > 0) {
-    if (chatHistory) chatHistory.innerHTML = savedChatHtml;
-    transitionToChat();
+  if (savedChatJson && savedChatJson.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(savedChatJson);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        isRestoringChatState = true;
+        transitionToChat();
+        parsed.slice(-50).forEach((item) => {
+          if (!item || !item.text) return;
+          if (item.sender === 'User') {
+            addMessage('User', item.text, null, null, item.text);
+          } else {
+            addMessage('AI', formatMarkdownAndProxyImages(item.text), null, item.workedFor || null);
+            const lastMsg = chatHistory ? chatHistory.lastElementChild : null;
+            if (lastMsg) {
+              lastMsg.dataset.rawMarkdown = item.text;
+              if (item.workedFor) lastMsg.dataset.workedFor = item.workedFor;
+              wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
+            }
+          }
+        });
+        isRestoringChatState = false;
+      }
+    } catch (_) {
+      isRestoringChatState = false;
+      sessionStorage.removeItem('tilux_chat_messages');
+    }
   }
 
   if (savedUrl && savedToken) {
     pairScreen.classList.add('hidden');
     chatScreen.classList.remove('hidden');
-    connectSocket(savedUrl, savedToken);
+    const savedHostId = localStorage.getItem('tilux_host_id');
+    const bootstrapTarget = (savedHostId && !savedUrl.startsWith('tilux_host_')) ? savedHostId : savedUrl;
+    connectSocket(bootstrapTarget, savedToken);
   }
 
   function saveChatState() {
-    if (chatHistory && chatHistory.children.length > 0) {
-      sessionStorage.setItem('tilux_chat_html', chatHistory.innerHTML);
+    if (isRestoringChatState || !chatHistory) return;
+    if (chatHistory.children.length === 0) {
+      sessionStorage.removeItem('tilux_chat_messages');
+      return;
     }
+    try {
+      const compact = [];
+      Array.from(chatHistory.children).slice(-50).forEach((el) => {
+        const isUser = el.classList.contains('user');
+        const sender = isUser ? 'User' : 'AI';
+        const rawText = isUser
+          ? (el.dataset.rawPrompt || (el.querySelector('.msg-content') ? el.querySelector('.msg-content').innerText : ''))
+          : (el.dataset.rawMarkdown || (el.querySelector('.msg-content') ? el.querySelector('.msg-content').innerText : ''));
+        const cleanText = String(rawText || '').trim();
+        if (cleanText) {
+          const entry = { sender, text: cleanText.slice(0, 12000) };
+          if (el.dataset.workedFor) entry.workedFor = el.dataset.workedFor;
+          compact.push(entry);
+        }
+      });
+      let serialized = JSON.stringify(compact);
+      while (serialized.length > 256000 && compact.length > 1) {
+        compact.shift();
+        serialized = JSON.stringify(compact);
+      }
+      sessionStorage.setItem('tilux_chat_messages', serialized);
+    } catch (_) {}
   }
 
   // Toast Helper with Anti-Spam & Deduplication
@@ -92,7 +219,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     const icon = type === 'success' ? 'fa-circle-check' : (type === 'error' ? 'fa-circle-exclamation' : 'fa-circle-info');
-    toast.innerHTML = `<i class="fa-solid ${icon}"></i><span>${msg}</span>`;
+    toast.innerHTML = `<i class="fa-solid ${icon}"></i><span>${escapeHtml(msg)}</span>`;
     container.appendChild(toast);
     setTimeout(() => {
       if (toast.parentNode) toast.parentNode.removeChild(toast);
@@ -140,25 +267,39 @@ document.addEventListener('DOMContentLoaded', () => {
       const handleFirebaseData = (rawData) => {
         try {
           const payload = JSON.parse(rawData);
-          const data = payload && payload.data ? payload.data : payload;
-          if (!data || typeof data !== 'object') return;
+          if (!payload || typeof payload !== 'object') return;
+          const pPath = payload.path || '/';
+          const rawVal = Object.prototype.hasOwnProperty.call(payload, 'data') ? payload.data : payload;
+          if (rawVal === null || rawVal === undefined) return;
 
-          
-
-          // Handle targeted patches vs full root snapshots
-          if (payload.path === '/settings' || (payload.path && payload.path.startsWith('/settings/'))) {
-            if (payload.path === '/settings') {
-               activeRemoteSettings = { ...activeRemoteSettings, ...data };
+          if (pPath === '/settings' || pPath.startsWith('/settings/')) {
+            if (pPath === '/settings' && typeof rawVal === 'object') {
+               activeRemoteSettings = { ...activeRemoteSettings, ...rawVal };
             } else {
-               const key = payload.path.replace('/settings/', '');
-               activeRemoteSettings[key] = data;
+               const key = pPath.replace('/settings/', '');
+               activeRemoteSettings[key] = rawVal;
             }
-          } else if (data && data.settings && typeof data.settings === 'object') {
-            activeRemoteSettings = { ...activeRemoteSettings, ...data.settings };
+            return;
           }
 
-          const freshWakeToken = data.wake_token ? data.wake_token.trim() : '';
-          const freshUrlRaw = data.tunnel_url || data.public_url || data.local_url;
+          let normalizedData = {};
+          if (typeof rawVal === 'object') {
+            normalizedData = rawVal;
+            if (normalizedData.settings && typeof normalizedData.settings === 'object') {
+              activeRemoteSettings = { ...activeRemoteSettings, ...normalizedData.settings };
+            }
+          } else if (pPath === '/tunnel_url') {
+            normalizedData = { tunnel_url: String(rawVal) };
+          } else if (pPath === '/local_url') {
+            normalizedData = { local_url: String(rawVal) };
+          } else if (pPath === '/wake_token') {
+            normalizedData = { wake_token: String(rawVal) };
+          } else {
+            return;
+          }
+
+          const freshWakeToken = normalizedData.wake_token ? String(normalizedData.wake_token).trim() : '';
+          const freshUrlRaw = normalizedData.tunnel_url || normalizedData.public_url || normalizedData.local_url;
 
           let isServerWokenUp = false;
           if (freshWakeToken) {
@@ -221,19 +362,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (resp.ok) {
         const data = await resp.json();
         if (!data) {
-          
           return null;
-        }
-
-        // Auto-adopt live Pair Token from Sync Database for Host ID lookup
-        if (data.pair_token && data.pair_token.trim()) {
-          const freshToken = data.pair_token.trim();
-          if (freshToken !== currentToken) {
-            
-            currentToken = freshToken;
-            if (tokenInput) tokenInput.value = freshToken;
-            localStorage.setItem('tilux_token', freshToken);
-          }
         }
 
         const freshUrlRaw = data.tunnel_url || data.public_url || data.local_url;
@@ -241,7 +370,7 @@ document.addEventListener('DOMContentLoaded', () => {
           const freshUrl = normalizeUrl(freshUrlRaw);
           const isPageHttps = window.location.protocol === 'https:';
           if (isPageHttps && freshUrl.startsWith('http://')) {
-            
+            showToast('PC tunnel is offline; HTTP LAN IP cannot be opened from an HTTPS page.', 'info');
             return null;
           }
           
@@ -322,13 +451,17 @@ document.addEventListener('DOMContentLoaded', () => {
       targetUrl = normalizeUrl(targetUrl);
     }
 
-    if (socket && socket.connected) {
+    if (socket) {
       const activeUri = (socket.io && socket.io.uri) ? normalizeUrl(socket.io.uri) : '';
-      if (activeUri && activeUri === normalizeUrl(targetUrl) && pairToken === currentToken) {
+      if (socket.connected && activeUri && activeUri === normalizeUrl(targetUrl) && pairToken === currentToken) {
         resetConnectBtn();
         return;
       }
-      socket.disconnect();
+      try {
+        socket.removeAllListeners();
+        socket.disconnect();
+      } catch (_) {}
+      socket = null;
     }
 
     serverUrlInput.value = rawInput;
@@ -339,19 +472,15 @@ document.addEventListener('DOMContentLoaded', () => {
     localStorage.setItem('tilux_actual_url', targetUrl);
     localStorage.setItem('tilux_token', pairToken);
 
-    updateBadge('Connecting via Tunnel...', false);
+    updateBadge('Connecting...', false);
 
-    
     socket = io(targetUrl, {
-      transports: ['websocket'],
+      transports: ['polling', 'websocket'],
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 4000,
-      timeout: 10000,
-      extraHeaders: {
-        'bypass-tunnel-reminder': 'true'
-      }
+      timeout: 12000
     });
 
     let connectErrCount = 0;
@@ -362,10 +491,24 @@ document.addEventListener('DOMContentLoaded', () => {
       socket.emit('pair_device', { token: connToken });
     });
 
-    socket.on('connect_error', (err) => {
-      
+    socket.on('connect_error', async () => {
       connectErrCount++;
       updateBadge('Offline (Reconnecting...)', false);
+      if (connectErrCount % 3 === 2) {
+        const hostLookup = rawInput.startsWith('tilux_host_') ? rawInput : (localStorage.getItem('tilux_host_id') || '');
+        if (hostLookup && hostLookup.startsWith('tilux_host_')) {
+          const refreshed = await checkFirebaseForUpdatedUrl(hostLookup, pairToken);
+          if (refreshed && normalizeUrl(refreshed) !== normalizeUrl(targetUrl)) {
+            connectSocket(hostLookup, pairToken);
+          }
+        }
+      }
+    });
+
+    socket.on('error', (err) => {
+      const msg = (err && err.message) ? err.message : 'Remote gateway error.';
+      showToast(msg, 'error');
+      toggleSendIcon(false);
     });
 
     let hasShownConnectedToast = false;
@@ -383,6 +526,10 @@ document.addEventListener('DOMContentLoaded', () => {
         localStorage.setItem('tilux_url', rawInput);
         localStorage.setItem('tilux_actual_url', targetUrl);
         localStorage.setItem('tilux_token', connToken);
+        if (data.host_id) {
+          localStorage.setItem('tilux_host_id', data.host_id);
+          subscribeToFirebaseHostEvents(data.host_id);
+        }
 
         pairScreen.classList.add('hidden');
         
@@ -471,7 +618,7 @@ document.addEventListener('DOMContentLoaded', () => {
       
       if (data.is_free_trial) {
           const hoursLeft = data.remaining_trial_hours !== undefined ? data.remaining_trial_hours : 24;
-          const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$1.00';
+          const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$0.20';
           if (billingTrialText) billingTrialText.textContent = `Trial: ${trialRem} (${hoursLeft}h)`;
       } else {
           const balance = (data.wallet_balance_usd !== undefined) ? '$' + Number(data.wallet_balance_usd).toFixed(2) : '$0.00';
@@ -482,10 +629,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const trialPillLabel = document.getElementById('modalTrialPillLabel');
       if (trialPillLabel) {
           if (data.is_free_trial) {
-              const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$1.00';
-              trialPillLabel.textContent = `24h Free Trial (${trialRem} of $1.00 · ${data.remaining_trial_hours || 24}h)`;
+              const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$0.20';
+              trialPillLabel.textContent = `24h Free Trial (${trialRem} of $0.20 · ${data.remaining_trial_hours || 24}h)`;
           } else if (data.remaining_trial_seconds > 0) {
-              trialPillLabel.textContent = `Trial $1.00 Limit Reached`;
+              trialPillLabel.textContent = `Trial $0.20 Limit Reached`;
           } else {
               trialPillLabel.textContent = `Pay-As-You-Go Billing Active`;
           }
@@ -511,7 +658,7 @@ document.addEventListener('DOMContentLoaded', () => {
                   <div class="history-item-card">
                       <div>
                           <strong style="color: #10b981;">+$${Number(item.amount_usd).toFixed(2)} USD</strong>
-                          <span class="history-gateway-badge">${item.gateway}</span>
+                          <span class="history-gateway-badge">${escapeHtml(item.gateway || 'paystack')}</span>
                       </div>
                       <div style="font-size: 11px; color: #a1a1aa;">
                           ${new Date(item.timestamp * 1000).toLocaleDateString()} ${new Date(item.timestamp * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
@@ -524,8 +671,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function fetchBillingData() {
       try {
-          const baseUrl = window.location.origin.includes('8932') ? '' : (window.SERVER_URL || 'http://127.0.0.1:8932');
-          const res = await fetch(`${baseUrl}/api/billing_status`);
+          const baseUrl = getActiveBackendUrl() || 'http://127.0.0.1:8932';
+          const res = await fetch(`${baseUrl}/api/billing_status`, {
+              cache: 'no-store',
+              headers: getAuthHeaders()
+          });
+          if (!res.ok) return;
           const data = await res.json();
           updateWalletModalUI(data);
       } catch (e) {
@@ -555,10 +706,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (btnText) btnText.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Initializing ${selectedGatewayName.toUpperCase()}...`;
 
       try {
-          const baseUrl = window.location.origin.includes('8932') ? '' : (window.SERVER_URL || 'http://127.0.0.1:8932');
+          const baseUrl = getActiveBackendUrl() || 'http://127.0.0.1:8932';
           const res = await fetch(`${baseUrl}/api/payment/initialize`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({
                   gateway: selectedGatewayName,
                   amount_usd: selectedTopupAmount,
@@ -576,7 +727,7 @@ document.addEventListener('DOMContentLoaded', () => {
               let pollAttempts = 0;
               const pollInterval = setInterval(async () => {
                   pollAttempts++;
-                  if (pollAttempts > 30) {
+                  if (pollAttempts > 60) {
                       clearInterval(pollInterval);
                       if (btnPay) btnPay.disabled = false;
                       updatePayButtonText();
@@ -585,20 +736,19 @@ document.addEventListener('DOMContentLoaded', () => {
                   try {
                       const vRes = await fetch(`${baseUrl}/api/payment/verify`, {
                           method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
+                          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                           body: JSON.stringify({
                               gateway: selectedGatewayName,
                               reference: verifyRef,
-                              amount_usd: selectedTopupAmount,
                               email: email
                           })
                       });
                       const vData = await vRes.json();
                       if (vData.status === 'success' && vData.billing) {
                           clearInterval(pollInterval);
-                          if (payWindow && !payWindow.closed) payWindow.close();
+                          try { if (payWindow && !payWindow.closed) payWindow.close(); } catch (_) {}
                           updateWalletModalUI(vData.billing);
-                          if (window.showToast) showToast(`🎉 Success! $${selectedTopupAmount.toFixed(2)} added to wallet.`, 'success');
+                          if (window.showToast) showToast(`Success! Balance updated.`, 'success');
                           if (btnPay) btnPay.disabled = false;
                           updatePayButtonText();
                       }
@@ -631,7 +781,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (document.getElementById('ram-fill')) document.getElementById('ram-fill').style.width = (stats.ram || 0) + '%';
 
       if (document.getElementById('swap-val')) document.getElementById('swap-val').innerText = (stats.swap || 0) + '%';
-      if (document.getElementById('swap-fill')) document.getElementById('swap-fill').style.width = (stats.swap || 0) + '%; background-color: #f59e0b;';
+      const swapFillEl = document.getElementById('swap-fill');
+      if (swapFillEl) {
+        swapFillEl.style.width = (stats.swap || 0) + '%';
+        swapFillEl.style.backgroundColor = '#f59e0b';
+      }
 
       if (document.getElementById('net-down')) document.getElementById('net-down').innerText = stats.net_down || '0 B/s';
       if (document.getElementById('net-up')) document.getElementById('net-up').innerText = stats.net_up || '0 B/s';
@@ -664,6 +818,21 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
 
+    // Live Token Streaming Updates
+    socket.on('agent_token', (data) => {
+      if (!data || typeof data.text !== 'string') return;
+      if (data.session_id && currentSessionId && data.session_id !== currentSessionId) return;
+      if (chatHistory && chatHistory.classList.contains('hidden')) {
+        transitionToChat();
+      }
+      if (!activeAiMessage) {
+        activeAiMessage = createAiMessage(Date.now());
+      }
+      if (typeof activeAiMessage.setStreamingText === 'function') {
+        activeAiMessage.setStreamingText(data.text);
+      }
+    });
+
     // Final AI Output Reply
     socket.on('agent_reply', (data) => {
       if (data) {
@@ -685,7 +854,12 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (data.reply) {
           addMessage('AI', formatMarkdownAndProxyImages(data.reply), null, data.worked_for);
           const lastMsg = chatHistory.lastElementChild;
-          if (lastMsg) wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
+          if (lastMsg) {
+            lastMsg.dataset.rawMarkdown = data.reply;
+            if (data.worked_for) lastMsg.dataset.workedFor = data.worked_for;
+            wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
+          }
+          saveChatState();
           if (data.requested_by === socket.id) {
             speakOnMobile(data.reply);
           }
@@ -706,29 +880,35 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!session || !session.messages) return;
       currentSessionId = session.id;
       transitionToChat();
+      revokeMobileBlobs(_mobileChatBlobs);
       if (chatHistory) chatHistory.innerHTML = '';
-      session.messages.forEach(msg => {
+      isRestoringChatState = true;
+      session.messages.forEach((msg, idx) => {
         if (msg.sender === 'User') {
-          let finalHtml = msg.text || '';
           let attHtml = null;
           if (msg.attachments && msg.attachments.length > 0) {
-            let targetBase = 'http://127.0.0.1:8932';
-            if (typeof socket !== 'undefined' && socket && socket.io && socket.io.uri) {
-              targetBase = socket.io.uri;
-            } else {
-              targetBase = (typeof targetUrl !== 'undefined' && targetUrl) ? targetUrl : (localStorage.getItem('tilux_url') || 'http://127.0.0.1:8932');
-            }
+            let targetBase = getActiveBackendUrl() || 'http://127.0.0.1:8932';
             const hostPrefix = targetBase.replace(/\/+$/, '');
-            let imgHtml = msg.attachments.map(url => `<img src="${hostPrefix}${url}&bypass-tunnel-reminder=true" onclick="openLightbox('${hostPrefix}${url}&bypass-tunnel-reminder=true')" class="chat-attachment-img">`).join('');
+            const sep = (u) => u.includes('?') ? '&' : '?';
+            let imgHtml = msg.attachments.map(url => {
+              const fullUrl = `${hostPrefix}${url}${sep(url)}bypass-tunnel-reminder=true`;
+              return `<img src="${fullUrl}" onclick="openLightbox('${fullUrl}')" class="chat-attachment-img">`;
+            }).join('');
             attHtml = `<div class="chat-attachment-container">${imgHtml}</div>`;
           }
-          addMessage('User', finalHtml, attHtml);
+          addMessage('User', msg.text || '', attHtml, null, msg.text || '', idx);
         } else {
-          addMessage('AI', formatMarkdownAndProxyImages(msg.text), null, msg.worked_for);
+          addMessage('AI', formatMarkdownAndProxyImages(msg.text), null, msg.worked_for, null, idx);
           const lastMsg = chatHistory.lastElementChild;
-          if (lastMsg) wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
+          if (lastMsg) {
+            lastMsg.dataset.rawMarkdown = msg.text || '';
+            if (msg.worked_for) lastMsg.dataset.workedFor = msg.worked_for;
+            wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
+          }
         }
       });
+      isRestoringChatState = false;
+      saveChatState();
       if (chatHistory) chatHistory.scrollTop = chatHistory.scrollHeight;
     });
 
@@ -769,6 +949,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   window.clearChat = function() {
+    revokeMobileBlobs(_mobileChatBlobs);
     if (chatHistory) {
       chatHistory.innerHTML = '';
       chatHistory.classList.add('hidden');
@@ -778,19 +959,23 @@ document.addEventListener('DOMContentLoaded', () => {
       initialView.classList.remove('fade-out');
     }
     if (orbContainer) orbContainer.classList.remove('docked');
+    sessionStorage.removeItem('tilux_chat_messages');
     sessionStorage.removeItem('tilux_chat_html');
     showToast('Chat history cleared', 'info');
   };
 
-  function addMessage(sender, htmlText, attachmentsHtml = null, workedFor = null) {
+  function addMessage(sender, htmlText, attachmentsHtml = null, workedFor = null, rawPromptOverride = null, serverIndex = null) {
     const msgDiv = document.createElement('div');
     msgDiv.className = `message ${sender.toLowerCase()}`;
+    const domMsgIndex = (serverIndex !== null && serverIndex !== undefined)
+      ? serverIndex
+      : chatHistory.querySelectorAll('.message').length;
+    msgDiv.dataset.msgIndex = String(domMsgIndex);
 
     if (attachmentsHtml) {
       const attContainer = document.createElement('div');
-      attContainer.innerHTML = attachmentsHtml;
-      // The HTML already contains <div class="chat-attachment-container">...</div>
-      msgDiv.appendChild(attContainer.firstChild);
+      attContainer.innerHTML = sanitizeRenderedHtml(attachmentsHtml);
+      if (attContainer.firstChild) msgDiv.appendChild(attContainer.firstChild);
     }
 
     if (htmlText && htmlText.trim() !== '') {
@@ -799,17 +984,19 @@ document.addEventListener('DOMContentLoaded', () => {
       contentDiv.style.position = 'relative';
       if (sender.toLowerCase() === 'user') {
         contentDiv.style.paddingRight = '38px';
+        contentDiv.innerHTML = escapeHtml(rawPromptOverride !== null ? rawPromptOverride : htmlText).replace(/\n/g, '<br>');
+      } else {
+        contentDiv.innerHTML = sanitizeRenderedHtml(htmlText);
       }
-      contentDiv.innerHTML = htmlText;
       if (workedFor && sender.toLowerCase() === 'ai') {
         const workedDiv = document.createElement('div');
         workedDiv.className = 'worked-for-container';
-        workedDiv.innerHTML = `<span class="worked-for-badge"><i class="fa-solid fa-clock"></i> Worked for ${workedFor}</span>`;
+        workedDiv.innerHTML = `<span class="worked-for-badge"><i class="fa-solid fa-clock"></i> Worked for ${escapeHtml(workedFor)}</span>`;
         contentDiv.appendChild(workedDiv);
       }
       
       if (sender.toLowerCase() === 'user') {
-        msgDiv.dataset.rawPrompt = htmlText;
+        msgDiv.dataset.rawPrompt = rawPromptOverride !== null ? rawPromptOverride : htmlText;
         const editBtn = document.createElement('button');
         editBtn.className = 'msg-edit-btn-icon';
         editBtn.title = 'Edit prompt';
@@ -893,7 +1080,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function triggerPromptEdit(msgDiv, newPrompt) {
     const allMsgs = Array.from(chatHistory.querySelectorAll('.message'));
-    const editIndex = allMsgs.indexOf(msgDiv);
+    const parsedIdx = parseInt(msgDiv.dataset.msgIndex || '', 10);
+    const editIndex = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : allMsgs.indexOf(msgDiv);
     if (editIndex === -1) return;
 
     let current = msgDiv;
@@ -987,14 +1175,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // Sanitize em dashes, en dashes, horizontal bars, and html entities globally
     formattedText = formattedText.replace(/[—–―⸺⸻]/g, '-').replace(/&(?:mdash|ndash|#8212|#8211|#x2014|#x2013);/gi, '-');
 
-    let parsed = typeof marked !== 'undefined' ? marked.parse(formattedText) : formattedText;
+    let parsed = typeof marked !== 'undefined' ? marked.parse(formattedText) : escapeHtml(formattedText).replace(/\n/g, '<br>');
+    parsed = sanitizeRenderedHtml(parsed);
+    const tokParam = currentToken ? `&token=${encodeURIComponent(currentToken)}` : '';
 
     // 1. Convert <img src="..."> tags to HTTP proxy URLs
     parsed = parsed.replace(/src=["'](file:\/\/[^"']+|\/[^"']+|[A-Za-z]:\\[^"']+|[^\s"']+\.(?:png|jpg|jpeg|webp|gif|svg))["']/gi, (match, p1) => {
       let finalSrc = p1;
       if (!p1.startsWith('http://') && !p1.startsWith('https://') && !p1.startsWith('data:')) {
         const cleanPath = p1.replace(/^file:\/\//, '');
-        finalSrc = `${hostPrefix}/api/file?path=${encodeURIComponent(cleanPath)}&bypass-tunnel-reminder=true`;
+        finalSrc = `${hostPrefix}/api/file?path=${encodeURIComponent(cleanPath)}${tokParam}&bypass-tunnel-reminder=true`;
       }
       return `src="${finalSrc}" onclick="openLightbox('${finalSrc}')" class="ai-generated-img"`;
     });
@@ -1004,7 +1194,7 @@ document.addEventListener('DOMContentLoaded', () => {
       let finalHref = p1;
       if (!p1.startsWith('http://') && !p1.startsWith('https://') && !p1.startsWith('data:')) {
         const cleanPath = p1.replace(/^file:\/\//, '');
-        finalHref = `${hostPrefix}/api/file?path=${encodeURIComponent(cleanPath)}&download=1&bypass-tunnel-reminder=true`;
+        finalHref = `${hostPrefix}/api/file?path=${encodeURIComponent(cleanPath)}&download=1${tokParam}&bypass-tunnel-reminder=true`;
       }
       return `href="${finalHref}" onclick="event.preventDefault(); downloadImage('${finalHref}')"`;
     });
@@ -1071,16 +1261,17 @@ document.addEventListener('DOMContentLoaded', () => {
       if (src && src.includes('/api/file?path=') && !src.startsWith('blob:')) {
             img.dataset.originalSrc = src;
             img.style.opacity = '0.5';
-            fetch(src, { headers: { 'bypass-tunnel-reminder': 'true', 'ngrok-skip-browser-warning': 'true' } })
+            fetch(src, { headers: getAuthHeaders({ 'ngrok-skip-browser-warning': 'true' }) })
             .then(res => {
                 if(!res.ok) throw new Error('Network error');
                 return res.blob();
             })
             .then(blob => {
                 const blobUrl = URL.createObjectURL(blob);
+                _mobileChatBlobs.push(blobUrl);
                 img.src = blobUrl;
                 img.style.opacity = '1';
-                img.setAttribute('onclick', `openLightbox('${blobUrl}')`);
+                img.onclick = () => openLightbox(blobUrl);
             })
             .catch(err => {
                 
@@ -1121,8 +1312,34 @@ document.addEventListener('DOMContentLoaded', () => {
     msgDiv.appendChild(contentDiv);
     chatHistory.appendChild(msgDiv);
     chatHistory.scrollTop = chatHistory.scrollHeight;
-    
+
+    let pendingStreamText = null;
+    let streamRenderTimer = null;
+    const cancelStreamTimer = () => {
+      if (streamRenderTimer) {
+        clearTimeout(streamRenderTimer);
+        streamRenderTimer = null;
+      }
+      pendingStreamText = null;
+    };
+
     return {
+      setStreamingText: function(partialText) {
+        pendingStreamText = partialText;
+        if (streamRenderTimer) return;
+        streamRenderTimer = setTimeout(() => {
+          streamRenderTimer = null;
+          if (pendingStreamText === null) return;
+          const textToRender = pendingStreamText;
+          const loadingIndicator = document.getElementById(`ai-loading-${loadingId}`);
+          if (loadingIndicator) loadingIndicator.style.display = 'none';
+          const textResponse = document.getElementById(`text-response-${loadingId}`);
+          if (textResponse) {
+            textResponse.innerHTML = formatMarkdownAndProxyImages(textToRender);
+          }
+          chatHistory.scrollTop = chatHistory.scrollHeight;
+        }, 60);
+      },
       updateEvents: function(events) {
         const container = document.getElementById(`events-container-${loadingId}`);
 
@@ -1186,6 +1403,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       },
       setReply: function(text, workedFor) {
+        cancelStreamTimer();
+        msgDiv.dataset.rawMarkdown = text || '';
+        if (workedFor) msgDiv.dataset.workedFor = workedFor;
         const container = document.getElementById(`events-container-${loadingId}`);
         if (container) {
           container.innerHTML = '';
@@ -1327,6 +1547,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function renderPreviews() {
     if (!previewContainer) return;
+    revokeMobileBlobs(_mobilePreviewBlobs);
     previewContainer.innerHTML = '';
     selectedFiles.forEach((file, index) => {
       const item = document.createElement('div');
@@ -1334,7 +1555,9 @@ document.addEventListener('DOMContentLoaded', () => {
       
       if (file.type.startsWith('image/')) {
         const img = document.createElement('img');
-        img.src = URL.createObjectURL(file);
+        const blobUrl = URL.createObjectURL(file);
+        _mobilePreviewBlobs.push(blobUrl);
+        img.src = blobUrl;
         item.appendChild(img);
       } else {
         const icon = document.createElement('i');
@@ -1385,6 +1608,7 @@ document.addEventListener('DOMContentLoaded', () => {
     for (const file of selectedFiles) {
       if (file.type.startsWith('image/')) {
         const fileUrl = URL.createObjectURL(file);
+        _mobileChatBlobs.push(fileUrl);
         attachmentImgs += `<img src="${fileUrl}" onclick="openLightbox('${fileUrl}')" class="chat-attachment-img">`;
       }
 
@@ -1405,6 +1629,7 @@ document.addEventListener('DOMContentLoaded', () => {
       inputField.value = '';
       inputField.style.height = 'auto';
     }
+    revokeMobileBlobs(_mobilePreviewBlobs);
     selectedFiles = [];
     if (previewContainer) previewContainer.innerHTML = '';
 
@@ -1440,11 +1665,68 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Mobile microphone recording -> /api/voice_upload
+  const mobileMicBtn = document.getElementById('mic-btn');
+  let mobileMediaRecorder = null;
+  let mobileAudioChunks = [];
+  if (mobileMicBtn) {
+    mobileMicBtn.addEventListener('click', async () => {
+      if (mobileMediaRecorder && mobileMediaRecorder.state === 'recording') {
+        mobileMediaRecorder.stop();
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showToast('Microphone recording is unavailable in this browser.', 'error');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mobileAudioChunks = [];
+        mobileMediaRecorder = new MediaRecorder(stream);
+        mobileMicBtn.style.color = '#ef4444';
+        mobileMediaRecorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) mobileAudioChunks.push(ev.data);
+        };
+        mobileMediaRecorder.onstop = async () => {
+          mobileMicBtn.style.color = '';
+          stream.getTracks().forEach(t => t.stop());
+          const blob = new Blob(mobileAudioChunks, { type: mobileMediaRecorder.mimeType || 'audio/webm' });
+          const fd = new FormData();
+          fd.append('audio', blob, 'voice.webm');
+          const backendUrl = getActiveBackendUrl() || 'http://127.0.0.1:8932';
+          try {
+            const resp = await fetch(`${backendUrl}/api/voice_upload`, {
+              method: 'POST',
+              headers: getAuthHeaders(),
+              body: fd
+            });
+            const data = await resp.json();
+            if (resp.ok && data.text) {
+              if (inputField) {
+                inputField.value = data.text;
+              }
+              sendPrompt(data.text);
+            } else {
+              showToast(data.error || 'Could not transcribe voice recording.', 'error');
+            }
+          } catch (err) {
+            showToast('Voice upload failed.', 'error');
+          }
+        };
+        mobileMediaRecorder.start();
+        showToast('Recording... tap microphone again to send.', 'info');
+      } catch (err) {
+        mobileMicBtn.style.color = '';
+        showToast('Microphone permission denied.', 'error');
+      }
+    });
+  }
+
   async function fetchSettingsForMobile(serverUrl) {
     if (!serverUrl) return;
     try {
       const resp = await fetch(`${serverUrl}/api/settings`, {
-        headers: { 'bypass-tunnel-reminder': 'true' }
+        headers: getAuthHeaders()
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -1488,13 +1770,10 @@ document.addEventListener('DOMContentLoaded', () => {
         activeAzureAudio = null;
       }
       
-      const backendUrl = (socket && socket.io && socket.io.uri) ? normalizeUrl(socket.io.uri) : normalizeUrl(localStorage.getItem('tilux_actual_url') || localStorage.getItem('tilux_url'));
+      const backendUrl = getActiveBackendUrl();
       const res = await fetch(`${backendUrl}/api/tts`, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'bypass-tunnel-reminder': 'true'
-        },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ text: cleanText, voiceName: targetVoiceStr, speed: targetSpeedStr })
       });
 
@@ -1603,10 +1882,10 @@ document.addEventListener('DOMContentLoaded', () => {
       
       item.innerHTML = `
         <div class="history-info">
-          <span class="history-title"><i class="fa-solid fa-message" style="margin-right: 6px; font-size: 11px; color: var(--accent);"></i> ${s.title}</span>
-          <span class="history-date">${s.timestamp}</span>
+          <span class="history-title"><i class="fa-solid fa-message" style="margin-right: 6px; font-size: 11px; color: var(--accent);"></i> ${escapeHtml(s.title || 'New Chat')}</span>
+          <span class="history-date">${escapeHtml(s.timestamp || '')}</span>
         </div>
-        <button type="button" class="history-del-btn" title="Delete conversation" onclick="deleteHistorySessionMobile('${s.id}', event)">
+        <button type="button" class="history-del-btn" title="Delete conversation" onclick="deleteHistorySessionMobile('${escapeHtml(s.id)}', event)">
           <i class="fa-solid fa-trash"></i>
         </button>
       `;
@@ -1624,6 +1903,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   window.startNewChatMobile = function() {
     currentSessionId = null;
+    revokeMobileBlobs(_mobileChatBlobs);
+    sessionStorage.removeItem('tilux_chat_messages');
+    sessionStorage.removeItem('tilux_chat_html');
     if (socket) {
       socket.emit('new_chat');
     }
@@ -1664,20 +1946,18 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   window.restartServerFromMobile = async function() {
-    if (!confirm("Are you sure you want to terminate and restart the PC server and main app?")) return;
+    const confirmed = await showMobileConfirm("Are you sure you want to terminate and restart the PC server and main app?", "Restart PC Server");
+    if (!confirmed) return;
 
-    const host = currentHost || localStorage.getItem("tilux_active_host") || "http://127.0.0.1:8932";
-    const tok = currentToken || localStorage.getItem("tilux_pair_token") || "";
+    const host = getActiveBackendUrl() || localStorage.getItem("tilux_actual_url") || localStorage.getItem("tilux_url") || "http://127.0.0.1:8932";
+    const tok = currentToken || localStorage.getItem("tilux_token") || "";
 
     showToast("Sending restart command to PC server...", "info");
 
     try {
       const res = await fetch(`${host}/api/restart_server`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Pair-Token': tok
-        },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ restart_app: true })
       });
       const data = await res.json();
@@ -1691,13 +1971,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     updateBadge('Rebooting...', false);
 
-    // Poll host until back online
+    // Poll /api/status (accessible remotely with X-Pair-Token) until back online
     let attempts = 0;
     const pollInterval = setInterval(async () => {
       attempts++;
       try {
-        const check = await fetch(`${host}/api/host_info`, {
-          headers: { 'X-Pair-Token': tok },
+        const check = await fetch(`${host}/api/status`, {
+          headers: getAuthHeaders(),
           cache: 'no-store'
         });
         if (check.ok) {
@@ -1786,20 +2066,26 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function parseQR(data) {
-    let hostOrUrl = '', tok = '';
+    let hostOrUrl = '', tok = '', explicitHostId = '';
     
     try {
       const obj = JSON.parse(data);
-      hostOrUrl = obj.host_id || obj.hostId || obj.url || obj.serverUrl || '';
+      explicitHostId = obj.host_id || obj.hostId || '';
+      hostOrUrl = explicitHostId || obj.url || obj.serverUrl || obj.local_url || '';
       tok = obj.token || obj.pairing_token || obj.pairToken || '';
     } catch (e) {
       const h = data.match(/(tilux_host_[a-zA-Z0-9_-]+)/i);
-      if (h) hostOrUrl = h[1];
+      if (h) {
+        explicitHostId = h[1];
+        hostOrUrl = h[1];
+      }
       const u = data.match(/(https?:\/\/[^\s]+)/i);
       if (!hostOrUrl && u) hostOrUrl = u[1];
       const t = data.match(/token=([^&\s]+)/i) || data.match(/(tilux_pair_[a-zA-Z0-9_-]+)/i);
       if (t) tok = t[1] || t[0];
     }
+
+    if (explicitHostId) localStorage.setItem('tilux_host_id', explicitHostId);
 
     if (!hostOrUrl && serverUrlInput.value) hostOrUrl = serverUrlInput.value;
     if (!tok && tokenInput.value) tok = tokenInput.value;
@@ -1842,7 +2128,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!activeUrl) return;
     try {
       const res = await fetch(`${activeUrl}/api/settings`, {
-        headers: { 'bypass-tunnel-reminder': 'true' }
+        headers: getAuthHeaders()
       });
       const data = await res.json();
       const input = document.getElementById('mobile-sudo-pass-input');
@@ -1859,17 +2145,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!input) return;
     try {
       const getRes = await fetch(`${activeUrl}/api/settings`, {
-        headers: { 'bypass-tunnel-reminder': 'true' }
+        headers: getAuthHeaders()
       });
       const currentSettings = await getRes.json();
       currentSettings.sudo_password = input.value;
 
       await fetch(`${activeUrl}/api/settings`, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'bypass-tunnel-reminder': 'true'
-        },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(currentSettings)
       });
       showToast('Sudo Vault password saved!', 'success');
